@@ -1,8 +1,14 @@
 name: Refresh public intelligence
+run-name: ${{ inputs.clock_run_id && format('Hourly timer {0}', inputs.clock_run_id) || format('Public refresh ({0})', github.event_name) }}
 on:
   schedule:
     - cron: '27 * * * *'
   workflow_dispatch:
+    inputs:
+      clock_run_id:
+        description: Run ID of the repository timer that requested this collection
+        required: false
+        type: string
   push:
     branches: [main]
 permissions: {}

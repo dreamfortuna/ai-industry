@@ -1,0 +1,36 @@
+name: Hourly collection clock
+run-name: Hourly clock after ${{ inputs.parent_run_id || 'bootstrap' }}
+on:
+  workflow_dispatch:
+    inputs:
+      parent_run_id:
+        description: Previous hourly clock run (leave empty to start)
+        required: false
+        type: string
+        default: ''
+permissions: {}
+concurrency:
+  group: research-hourly-clock
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    if: github.repository == 'dreamfortuna/ai-industry' && github.ref == 'refs/heads/main'
+    environment: research-hourly-clock
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check publication and pass the clock to the next run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOCK_PARENT_ID: ${{ inputs.parent_run_id }}
+        run: node scripts/cloud/hourly-clock.mjs
