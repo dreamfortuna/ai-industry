@@ -11,6 +11,24 @@ const text = (value, limit) => typeof value === "string" ? value.trim().slice(0,
 const time = value => typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
+function paperDates(record, previous) {
+  const kind = record.dateKind;
+  const verified = kind === "published" || kind === "revised";
+  // Older RSS snapshots placed the announcement in publishedAt. Only an identified Atom record establishes v1.
+  const publishedAt = (kind ? time(record.publishedAt) : null) ?? (previous?.dateKind ? time(previous.publishedAt) : null);
+  const updatedAt = (kind ? time(record.updatedAt) : null) ?? time(previous?.updatedAt);
+  const rss = (record.sourceId ?? record.source?.id ?? "").startsWith("rss-arxiv-");
+  const announcedAt = time(record.announcedAt) ?? time(previous?.announcedAt) ?? (!kind && rss ? time(record.publishedAt) : null);
+  const version = count(record.version) || count(previous?.version) || null;
+  if ((verified || (!kind && previous?.updatedAt)) && (updatedAt || publishedAt)) {
+    const revised = kind === "revised" || (updatedAt && publishedAt && updatedAt > publishedAt) || version > 1;
+    return {publishedAt, updatedAt, announcedAt, version, timelineAt: updatedAt ?? publishedAt, dateKind: revised ? "revised" : "published"};
+  }
+  const timelineAt = announcedAt ?? time(record.discoveredAt) ?? time(record.timelineAt);
+  return {publishedAt, updatedAt, announcedAt, version, timelineAt, dateKind: announcedAt ? "announced" : "recorded"};
+}
+const isArxiv = url => new URL(url).hostname === "arxiv.org";
+
 function discussionOf(entry) {
   if (!entry || !["IT之家", "Hacker News"].includes(entry.platform)) return null;
   const url = publicArticleUrl(entry.platform === "IT之家" ? "ithome-hot" : "hn-robotaxi", entry.url);
@@ -20,16 +38,19 @@ function discussionOf(entry) {
   return { platform: entry.platform, url, comments, points, rank: rank || null };
 }
 
-function projectCandidate(article, topics, generatedAt) {
+function projectCandidate(article, topics, generatedAt, known) {
   const url = publicArticleUrl(article.sourceId, article.url);
-  const publishedAt = time(article.publishedAt), title = text(article.title, 500);
-  if (!url || !title || !publishedAt || !/^[\w-]{1,96}$/.test(article.id)) return null;
+  const title = text(article.title, 500);
+  if (!url || !title || !/^[\w-]{1,96}$/.test(article.id)) return null;
+  const dates = isArxiv(url) ? paperDates(article, known.get(publicIdentity(url)))
+    : {publishedAt: time(article.publishedAt), timelineAt: time(article.publishedAt)};
+  if (!dates.timelineAt) return null;
   const links = [...new Set(article.topics)].map(slug => topics.get(slug)).filter(Boolean).map(({slug, name}) => ({slug, name}));
   if (!links.length) return null;
   return {
     id: article.id, title, originalTitle: null, summary: text(article.summary, 900) || null, reason: text(article.reason, 300) || null,
     source: {id: article.sourceId, name: text(article.sourceName, 100)}, links: {original: url},
-    publishedAt, discoveredAt: generatedAt, timelineAt: publishedAt, category: article.category, tags: links.map(t => t.name),
+    ...dates, discoveredAt: generatedAt, category: article.category, tags: links.map(t => t.name),
     channel: "news", selected: false, score: null, x: null, readingMode: "summary-only",
     topics: links, tagTopics: Object.fromEntries(links.map(t => [t.name, t.slug])),
     reviewStage: "candidate", evidence: text(article.evidence, 80), priority: Math.min(100, Math.max(0, Number(article.score) || 0)),
@@ -42,7 +63,8 @@ function hotStories(batch, byBatchId, now) {
   for (const event of batch.events ?? []) {
     const articles = event.articleIds.map(id => byBatchId.get(id)).filter(Boolean);
     const lead = articles[0];
-    if (!lead || now - Date.parse(event.latestPublishedAt) > 2 * DAY) continue;
+    const activity = time(event.latestActivityAt ?? event.latestPublishedAt);
+    if (!lead || !activity || now - Date.parse(activity) > 2 * DAY) continue;
     const signals = articles.map(i => i.discussion).filter(Boolean);
     const sourceNames = [...new Set(articles.map(i => i.source.name))];
     const best = signals.sort((a, b) => (b.comments ?? 0) - (a.comments ?? 0) || (b.points ?? 0) - (a.points ?? 0))[0];
@@ -83,11 +105,15 @@ export function mergePublicEdition(seed, previous, editorial, batch) {
   }
   for (const i of prior.items) {
     const key = publicIdentity(i.links.original);
-    if (i.reviewStage === "candidate" && !withdrawn.has(hash(key)) && now - Date.parse(i.publishedAt) <= 90 * DAY) byUrl.set(key, i);
+    if (i.reviewStage === "candidate" && !withdrawn.has(hash(key))) {
+      const dates = isArxiv(key) ? paperDates(i, i) : {};
+      const retained = {...i, ...dates};
+      if (now - Date.parse(retained.timelineAt) <= 90 * DAY) byUrl.set(key, retained);
+    }
   }
   let newArticles = 0;
   for (const article of batch.articles) {
-    const i = projectCandidate(article, topics, lastSuccessAt);
+    const i = projectCandidate(article, topics, lastSuccessAt, known);
     if (!i) continue;
     const key = publicIdentity(i.links.original);
     if (withdrawn.has(hash(key))) continue;
@@ -101,7 +127,9 @@ export function mergePublicEdition(seed, previous, editorial, batch) {
     const candidate = byUrl.get(key);
     if (candidate && candidate.id !== i.id) aliasCandidates[candidate.id] = i.id;
     const source = candidate && i.source.name === "微信公众号" ? candidate.source : i.source;
-    byUrl.set(key, {...i, source, reviewStage: "reviewed", discussion: candidate?.discussion ?? null, eventKey: candidate?.eventKey});
+    const priorPaper = known.get(key);
+    const dates = isArxiv(key) ? paperDates(candidate ?? (priorPaper?.dateKind ? priorPaper : i), priorPaper) : {};
+    byUrl.set(key, {...i, ...dates, source, reviewStage: "reviewed", discussion: candidate?.discussion ?? priorPaper?.discussion ?? null, eventKey: candidate?.eventKey ?? priorPaper?.eventKey});
   }
   // Within a Beijing day put the most relevant and widely discussed items first.
   const items = [...byUrl.values()].sort((a, b) => b.timelineAt.localeCompare(a.timelineAt) || a.id.localeCompare(b.id));
@@ -143,8 +171,9 @@ export function updateFrontPage(html, edition, snapshot) {
   const byId = new Map(edition.items.map(i => [i.id, i]));
   const rows = edition.cards.slice(0, 40).map(card => {
     const i = byId.get(card.id);
+    const label = {published:"首版", revised:"修订", announced:"arXiv 公告", recorded:"收录"}[i.dateKind] ?? "发表";
     return '<article><h2><a href="' + escapeHtml(i.links.original) + '">' + escapeHtml(i.title) +
-      '</a></h2><p>' + escapeHtml(i.source.name) + ' · ' + escapeHtml(i.publishedAt) + '</p><p>' + escapeHtml(i.summary) + '</p></article>';
+      '</a></h2><p>' + escapeHtml(i.source.name) + ' · ' + label + ' ' + escapeHtml(i.dateKind ? i.timelineAt : i.publishedAt) + '</p><p>' + escapeHtml(i.summary) + '</p></article>';
   }).join("");
   if (!html.includes('name="edition"') || !html.includes("<noscript>")) throw new Error("Missing edition template");
   return html.replace(/<meta name="edition" content="[^"]*">/, '<meta name="edition" content="' + hash(snapshot) + '">')

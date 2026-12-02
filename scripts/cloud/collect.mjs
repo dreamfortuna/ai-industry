@@ -6,6 +6,7 @@ import { parseArgs } from "node:util";
 import { DIRECTORY_URL, FIXED_SOURCES, INSTITUTIONS, chooseDirectory, hash, officialSourceForReference, publicArticleUrl, publicIdentity, readPublicDirectory } from "./catalog.mjs";
 import { cleanText, makeBatchArticles, rankArticle } from "./ranking.mjs";
 import { parseSource } from "./parsers.mjs";
+import { arxivSource, enrichArxivDates, pacedArxivReader } from "./arxiv-dates.mjs";
 
 const DAY=86400000;
 async function getText(url,headers={}) {
@@ -24,7 +25,12 @@ async function getText(url,headers={}) {
       if(request.origin!==first.origin || request.username || request.password) throw new Error("忽略跨站重定向");
       continue;
     }
-    if (!response.ok) { await response.body?.cancel(); throw new Error("HTTP "+response.status); }
+    if (!response.ok) {
+      await response.body?.cancel();
+      const error=new Error("HTTP "+response.status), retry=response.headers.get("retry-after");
+      if (retry) error.retryAfterMs=/^\d+$/.test(retry) ? Number(retry)*1000 : Math.max(0,Date.parse(retry)-Date.now());
+      throw error;
+    }
     let size=0;
     const chunks=[];
     for await (const chunk of response.body) {
@@ -70,11 +76,12 @@ async function directory(state,now,read) {
   state.directory=cache;
   return {entries,status};
 }
-export async function collect(state,{now=Date.now(),read=getText}={}) {
+export async function collect(state,{now=Date.now(),read=getText,arxivPause}={}) {
   if(state.version!==1) throw new Error("无法读取采集状态版本");
   const iso=new Date(now).toISOString();
   const catalogRevision=hash(FIXED_SOURCES.map(s=>s.id+" "+s.url).join("\n"));
   const prior=state.sources ?? {};
+  const arxivRead=pacedArxivReader(read,state.arxivAccess ??= {},{pause:arxivPause});
   const directoryResult=await directory(state,now,read);
   const selection=chooseDirectory(directoryResult.entries,prior,now,state.exploreCursor ?? 0);
   const sources=FIXED_SOURCES.filter(s=>!INSTITUTIONS.has(s.id)
@@ -97,7 +104,8 @@ export async function collect(state,{now=Date.now(),read=getText}={}) {
     }
     try {
       const needsSecondRead=source.id.startsWith("wechat-feed-") && prev.firstRelevantReadAt && !prev.verifiedAt;
-      const response=await read(source.url,needsSecondRead || state.catalogRevision!==catalogRevision ? {} : conditions(prev));
+      const fetchListing=arxivSource(source.id) ? arxivRead : read;
+      const response=await fetchListing(source.url,needsSecondRead || state.catalogRevision!==catalogRevision ? {} : conditions(prev));
       if(response.status===304 && !prev.lastSuccessAt) throw new Error("首次读取信源返回 304");
       if(response.status===304) {
         cursor.status="unchanged";
@@ -127,7 +135,8 @@ export async function collect(state,{now=Date.now(),read=getText}={}) {
             if(!cursor.verifiedAt && prev.firstRelevantReadAt && iso>prev.firstRelevantReadAt) cursor.verifiedAt=iso;
           }
         }
-        cursor.latestPublishedAt=latest ?? prev.latestPublishedAt ?? null;
+        if (arxivSource(source.id)) cursor.latestAnnouncedAt=latest ?? prev.latestAnnouncedAt ?? null;
+        else cursor.latestPublishedAt=latest ?? prev.latestPublishedAt ?? null;
         cursor.etag=response.etag;
         cursor.lastModified=response.lastModified;
         cursor.status="ok";
@@ -181,6 +190,15 @@ export async function collect(state,{now=Date.now(),read=getText}={}) {
     }
   }
   const content=makeBatchArticles(articles);
+  // Ranking uses the public news window. Replace RSS announcement timestamps by the distinct
+  // original/version/activity dates before any article, event or source date leaves the collector.
+  const originalDates=await enrichArxivDates(content,state,{now,read:arxivRead});
+  for (const status of statuses.filter(s=>arxivSource(s.id))) {
+    const cursor=states[status.id];
+    status.latestAnnouncedAt=cursor.latestAnnouncedAt ?? cursor.entries[0]?.publishedAt ?? null;
+    status.latestPublishedAt=originalDates.get(status.id) ?? null;
+    cursor.latestPublishedAt=status.latestPublishedAt;
+  }
   const metrics={
     parsedSources:statuses.filter(s=>s.status==="ok").length,
     unchangedSources:statuses.filter(s=>s.status==="unchanged").length,
