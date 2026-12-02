@@ -1,0 +1,91 @@
+name: Refresh public intelligence
+on:
+  schedule:
+    - cron: '27 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions: {}
+concurrency:
+  group: public-intelligence-edition
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Restore source validators and recent public candidates
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/source-state.json
+          key: intelligence-sources-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: intelligence-sources-v1-
+      - name: Collect and prepare reading edition
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/site"
+          mkdir -p "$output"
+          cp .nojekyll LICENSE index.html all.html driving.html robots.html safety.html mark.svg app.svg app2.svg app3.svg app4.svg app.css app.js licenses.md "$output/"
+          load_public_file() {
+            local branch=$1 file=$2 destination=$3 status
+            if git ls-remote --exit-code --heads origin "refs/heads/$branch" > /dev/null; then
+              git fetch --no-tags --depth=1 origin "refs/heads/$branch:refs/remotes/origin/$branch"
+              git show "origin/$branch:$file" > "$destination"
+            else
+              status=$?
+              test "$status" -eq 2 || return "$status"
+            fi
+          }
+          load_public_file public-feed edition.json "$RUNNER_TEMP/previous.json"
+          load_public_file editorial editorial.json "$RUNNER_TEMP/editorial.json"
+          node scripts/cloud/collect.mjs --state "$RUNNER_TEMP/source-state.json" --output "$RUNNER_TEMP/batch.json"
+          node scripts/pages/merge-public.mjs --batch "$RUNNER_TEMP/batch.json" --seed edition.json --previous "$RUNNER_TEMP/previous.json" --editorial "$RUNNER_TEMP/editorial.json" --destination "$output"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+      - name: Save reader history on its own branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          wt="$RUNNER_TEMP/history"
+          if git show-ref --verify --quiet refs/remotes/origin/public-feed; then
+            git worktree add --detach "$wt" refs/remotes/origin/public-feed
+          else
+            git worktree add --orphan -b public-feed "$wt"
+          fi
+          cp "$RUNNER_TEMP/site/edition.json" "$wt/edition.json"
+          git -C "$wt" add -- edition.json
+          if ! git -C "$wt" diff --cached --quiet; then
+            git -C "$wt" -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Refresh public reading edition"
+            git -C "$wt" push origin HEAD:refs/heads/public-feed
+          fi
+      - name: Save source validators
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/source-state.json
+          key: intelligence-sources-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+  publish:
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Publish public site
+        id: deploy
+        uses: actions/deploy-pages@v4
