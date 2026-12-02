@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { beijingDate } from "../../packages/contracts/src/time.ts";
 import { publicArticleUrl, publicIdentity } from "../cloud/catalog.mjs";
 
 const DAY = 86400000;
@@ -9,7 +10,6 @@ const hash = value => createHash("sha256").update(value).digest("hex").slice(0, 
 const text = (value, limit) => typeof value === "string" ? value.trim().slice(0, limit) : "";
 const time = value => typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
-const day = stamp => new Date(Date.parse(stamp) + 8 * 3600000).toISOString().slice(0, 10);
 
 function discussionOf(entry) {
   if (!entry || !["IT之家", "Hacker News"].includes(entry.platform)) return null;
@@ -108,7 +108,7 @@ export function mergePublicEdition(seed, previous, editorial, batch) {
   const itemIds = new Set(items.map(i => i.id));
   const aliases = Object.fromEntries(Object.entries(aliasCandidates).filter(([, id]) => itemIds.has(id)));
   const home = items.filter(i => i.selected || i.reviewStage === "candidate").sort((a, b) =>
-    day(b.timelineAt).localeCompare(day(a.timelineAt)) || (b.priority ?? 101) - (a.priority ?? 101) || b.timelineAt.localeCompare(a.timelineAt));
+    beijingDate(b.timelineAt).localeCompare(beijingDate(a.timelineAt)) || (b.priority ?? 101) - (a.priority ?? 101) || b.timelineAt.localeCompare(a.timelineAt));
   const groups = new Map();
   for (const i of home) {
     const key = i.eventKey || "a" + i.id;
