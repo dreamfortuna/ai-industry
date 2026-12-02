@@ -84,10 +84,12 @@ export async function collect(state,{now=Date.now(),read=getText}={}) {
   const primaryFailed=new Set(sources.filter(s=>prior[s.id]?.status==="error").map(s=>s.name));
   sources.push(...selection.sources.filter(s=>!fixedNames.has(s.name) || primaryFailed.has(s.name)));
   const states={...prior}, statuses=[], articles=[], relevantText=[], references=new Map();
+  const observedArticleUrls=new Set();
+  let relevantRows=0;
   async function visit(source) {
     const prev=prior[source.id] ?? {};
     const cursor={...prev,name:source.name,kind:source.kind,evidence:source.evidence,checkedAt:iso};
-    let found=0;
+    let found=0, rawCount=0;
     const relevant=new Map();
     for(const raw of prev.entries ?? []) {
       const a=rankArticle(source,raw,now);
@@ -99,9 +101,10 @@ export async function collect(state,{now=Date.now(),read=getText}={}) {
       if(response.status===304 && !prev.lastSuccessAt) throw new Error("首次读取信源返回 304");
       if(response.status===304) {
         cursor.status="unchanged";
-        found=prev.found ?? 0;
       } else {
-        const records=await parseSource(source,response.text,async url=>(await read(url)).text);
+        const parsed=await parseSource(source,response.text,async url=>(await read(url)).text);
+        const {records}=parsed;
+        rawCount=parsed.rawCount;
         found=records.length;
         let latest=null;
         for(const r of records) {
@@ -112,9 +115,12 @@ export async function collect(state,{now=Date.now(),read=getText}={}) {
           }
           const a=rankArticle(source,r,now);
           if(!a) continue;
+          const identity=publicIdentity(a.url);
+          observedArticleUrls.add(identity);
+          relevantRows++;
           const raw={url:a.url,title:a.title,summary:cleanText(r.summary).slice(0,1200),publishedAt:a.publishedAt,
             original:a.original,discussion:a.discussion,references:r.references ?? []};
-          relevant.set(publicIdentity(a.url),raw);
+          relevant.set(identity,raw);
           cursor.lastRelevantAt=iso;
           if(source.id.startsWith("wechat-feed-")) {
             cursor.firstRelevantReadAt ??= iso;
@@ -125,9 +131,9 @@ export async function collect(state,{now=Date.now(),read=getText}={}) {
         cursor.etag=response.etag;
         cursor.lastModified=response.lastModified;
         cursor.status="ok";
+        cursor.found=found;
       }
       cursor.lastSuccessAt=iso;
-      cursor.found=found;
       delete cursor.error;
     } catch (error) {
       cursor.status="error";
@@ -149,7 +155,7 @@ export async function collect(state,{now=Date.now(),read=getText}={}) {
         }
       }
     }
-    statuses.push({id:source.id,name:source.name,status:cursor.status,found,lastSuccessAt:cursor.lastSuccessAt ?? null,latestPublishedAt:cursor.latestPublishedAt ?? null});
+    statuses.push({id:source.id,name:source.name,status:cursor.status,found,rawCount,lastSuccessAt:cursor.lastSuccessAt ?? null,latestPublishedAt:cursor.latestPublishedAt ?? null});
   }
   await parallel(sources,visit);
   const observed=relevantText.join("\n");
@@ -175,10 +181,17 @@ export async function collect(state,{now=Date.now(),read=getText}={}) {
     }
   }
   const content=makeBatchArticles(articles);
+  const metrics={
+    parsedSources:statuses.filter(s=>s.status==="ok").length,
+    unchangedSources:statuses.filter(s=>s.status==="unchanged").length,
+    raw:statuses.reduce((count,s)=>count+s.rawCount,0),
+    relevant:relevantRows,unique:observedArticleUrls.size,duplicate:relevantRows-observedArticleUrls.size,
+  };
   state.sources=states;
+  state.lastBatch={generatedAt:iso,metrics};
   state.catalogRevision=catalogRevision;
   state.exploreCursor=selection.cursor;
-  return {version:1,generatedAt:iso,...content,
+  return {version:1,generatedAt:iso,...content,metrics,
     sources:statuses.sort((a,b)=>a.id.localeCompare(b.id)),
     discovery:{directorySize:directoryResult.entries.length,directoryStatus:directoryResult.status,testedPublishers:selection.sources.length,
       verifiedPublishers:directoryResult.entries.filter(s=>states[s.id]?.verifiedAt && now-Date.parse(states[s.id].lastRelevantAt)<28*DAY).length,
@@ -202,7 +215,7 @@ async function main() {
   await atomic(values.output,batch);
   await atomic(values.state,state);
   console.log(JSON.stringify({articles:batch.articles.length,events:batch.events.length,sources:batch.sources.length,
-    failed:batch.sources.filter(s=>s.status==="error").map(s=>s.id),...batch.discovery}));
+    failed:batch.sources.filter(s=>s.status==="error").map(s=>s.id),...batch.metrics,...batch.discovery}));
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {
   main().catch(err=>{console.error(errorName(err));process.exitCode=1;});

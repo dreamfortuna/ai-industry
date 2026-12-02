@@ -84,7 +84,7 @@ function itRank(html,source) {
     for (const piece of section.split(/(?=\bdata-news-id=)/i).slice(1)) {
       const url=piece.match(/<a\s[^>]*href=["']([^"']+)/i)?.[1];
       const title=webClass(piece,"plc-title");
-      if (!hasScene(title) || !publicArticleUrl(source.id,url ?? "")) continue;
+      if (!publicArticleUrl(source.id,url ?? "")) continue;
       entries.push({url,title,summary:"",publishedAt:null,discussion:{platform:"IT之家",url,comments:integer(webClass(piece,"review-num")),points:null,rank:integer(webClass(piece,"rank-num"))}});
     }
   }
@@ -101,24 +101,26 @@ function officialList(source,html) {
     let title=plain(attr(tag,"title") || content);
     const ownTitle=title.length>=7 && !/^(read more|view more|阅读全文)/i.test(title);
     if (!ownTitle) title="";
-    if (source.kind==="beijing" && !hasScene(title)) continue;
     if (!entries.has(url) || title) entries.set(url,{url,title,publishedAt:null,summary:""});
   }
   if (!entries.size && source.kind!=="beijing") throw new Error("未发现受信机构的公开文章链接");
   if (source.kind==="beijing" && !html.includes("default_news")) throw new Error("北京政策列表结构已变化");
-  return [...entries.values()].slice(0,8);
+  return [...entries.values()];
+}
+function listing(records) {
+  return {records,rawCount:records.length};
 }
 export async function parseSource(source,text,fetchText) {
-  if(source.kind==="rss") return parseFeed(source,text);
+  if(source.kind==="rss") return listing(parseFeed(source,text));
   if(source.kind==="album") {
     const first=parseAlbum(source,text);
     const dated=first.filter(r=>r.publishedAt);
-    if (dated.length<=1 || dated[0].publishedAt>=dated.at(-1).publishedAt) return first;
+    if (dated.length<=1 || dated[0].publishedAt>=dated.at(-1).publishedAt) return listing(first);
     const newest=new URL(source.url);
     newest.searchParams.set("is_reverse","1");
-    return parseAlbum(source,await fetchText(newest.href));
+    return listing(parseAlbum(source,await fetchText(newest.href)));
   }
-  if(source.kind==="hn") return hn(text);
+  if(source.kind==="hn") return listing(hn(text));
   if(source.kind==="xiaomi") {
     const entries=[];
     for(const [,anchor,body] of text.matchAll(/(<a\b[^>]*>)([\s\S]*?)<\/a>/gi)) {
@@ -131,21 +133,25 @@ export async function parseSource(source,text,fetchText) {
       entries.push({url,title,summary:webClass(body,"blog-card-excerpt"),publishedAt:date+" 00:00 GMT"});
     }
     if(!entries.length) throw new Error("小米机器人研究官网未返回有发布日期的研究项目");
-    return entries;
+    return listing(entries);
   }
   if(source.kind==="ntsb") {
     const entries=[];
     for (const section of text.split("<!-- END Single News Item -->")) {
-      const url=section.match(/<a\s[^>]*href=["']([^"']+NR-[^"']+\.aspx)["'][^>]*class=["']link-more/i)?.[1];
-      if (!url) continue;
+      const links=[...section.matchAll(/<a\b[^>]*>/gi)].map(m=>m[0]);
+      const article=links.filter(link=>attr(link,"class").split(/\s+/).includes("link-more"))
+        .map(link=>attr(link,"href")).filter(href=>href && URL.canParse(href,source.url))
+        .map(href=>publicArticleUrl(source.id,new URL(href,source.url).href)).find(Boolean);
+      if (!article) continue;
       const title=plain(tag(section,"h3"));
       const date=plain(section.match(/<div\s+class=["']time["'][^>]*>\s*<p>([^<]+)<\/p>/i)?.[1]);
-      if (title && date) entries.push({title,url:new URL(url,source.url).href,summary:plain(tag(section,"h4")),publishedAt:date+" 00:00 GMT"});
+      if (title && date) entries.push({title,url:article,summary:plain(tag(section,"h4")),publishedAt:date+" 00:00 GMT"});
     }
     if (!entries.length) throw new Error("NTSB 公告列表未返回带日期的文章");
-    return entries;
+    return listing(entries);
   }
-  const entries=source.kind==="ithome" ? itRank(text,source) : officialList(source,text);
+  const listed=source.kind==="ithome" ? itRank(text,source) : officialList(source,text);
+  const entries=["ithome","beijing"].includes(source.kind) ? listed.filter(entry=>hasScene(entry.title)) : listed;
   const seen=new Map();
   for (const entry of entries) if (!seen.has(entry.url)) seen.set(entry.url,entry);
   const limited=[...seen.values()].slice(0,8);
@@ -160,5 +166,9 @@ export async function parseSource(source,text,fetchText) {
     for (const result of batch) if(result.status==="fulfilled" && result.value.publishedAt) prepared.push(result.value);
   }
   if (limited.length && !prepared.length) throw new Error("文章详情没有可核实的发布时间");
-  return prepared;
+  const details=new Map(prepared.map(entry=>[entry.url,entry]));
+  // A day-rank row and a hot-comments row may describe the same story. Fetch details once,
+  // keep both observations with their real metrics until the canonical article is counted.
+  const records=entries.filter(entry=>details.has(entry.url)).map(entry=>({...entry,...details.get(entry.url),discussion:entry.discussion}));
+  return {records,rawCount:listed.length};
 }

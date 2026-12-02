@@ -61,7 +61,7 @@ function hotStories(batch, byBatchId, now) {
     computedAt: entries.length ? batch.generatedAt : null, windowHours: 48}};
 }
 
-/** The approved editor snapshot is authoritative for reviewed articles, including withdrawals. */
+/** Only a verified editorial withdrawal may erase an approved article across runs. */
 export function mergePublicEdition(seed, previous, editorial, batch) {
   const lastSuccessAt = time(batch.generatedAt);
   const successful = batch.sources.filter(s => ["ok", "unchanged"].includes(s.status));
@@ -72,17 +72,18 @@ export function mergePublicEdition(seed, previous, editorial, batch) {
   const prior = previous ?? seed;
   const known = new Map(prior.items.map(i => [publicIdentity(i.links.original), i]));
   const byUrl = new Map(), byBatchId = new Map();
-  const withdrawn = new Set(prior.withdrawn ?? []);
+  const withdrawn = new Set([...(prior.withdrawn ?? []), ...(editorial?.withdrawn ?? [])]);
   if (editorial) {
-    const present = new Set(editorial.items.map(i => hash(publicIdentity(i.links.original))));
-    for (const i of prior.items) {
-      const digest = hash(publicIdentity(i.links.original));
-      if (i.reviewStage !== "candidate" && !present.has(digest)) withdrawn.add(digest);
-    }
-    for (const digest of present) withdrawn.delete(digest);
+    for (const i of editorial.items) withdrawn.delete(hash(publicIdentity(i.links.original)));
+  }
+  const confirmed = new Map();
+  for (const i of [...seed.items, ...prior.items, ...approved.items]) {
+    const key = publicIdentity(i.links.original);
+    if (i.reviewStage !== "candidate" && !withdrawn.has(hash(key))) confirmed.set(key, i);
   }
   for (const i of prior.items) {
-    if (i.reviewStage === "candidate" && now - Date.parse(i.publishedAt) <= 90 * DAY) byUrl.set(publicIdentity(i.links.original), i);
+    const key = publicIdentity(i.links.original);
+    if (i.reviewStage === "candidate" && !withdrawn.has(hash(key)) && now - Date.parse(i.publishedAt) <= 90 * DAY) byUrl.set(key, i);
   }
   let newArticles = 0;
   for (const article of batch.articles) {
@@ -96,8 +97,7 @@ export function mergePublicEdition(seed, previous, editorial, batch) {
     byBatchId.set(article.id, i);
   }
   const aliasCandidates = {...prior.aliases};
-  for (const i of approved.items) {
-    const key = publicIdentity(i.links.original);
+  for (const [key, i] of confirmed) {
     const candidate = byUrl.get(key);
     if (candidate && candidate.id !== i.id) aliasCandidates[candidate.id] = i.id;
     const source = candidate && i.source.name === "微信公众号" ? candidate.source : i.source;
@@ -127,11 +127,15 @@ export function mergePublicEdition(seed, previous, editorial, batch) {
   });
   for (const [id, candidate] of byBatchId) byBatchId.set(id, byUrl.get(publicIdentity(candidate.links.original)));
   const {storyItems, hot} = hotStories(batch, byBatchId, now);
+  const metricKeys = ["parsedSources", "unchangedSources", "raw", "relevant", "unique", "duplicate"];
+  const metrics = batch.metrics && Object.fromEntries(metricKeys.map(key => [key, batch.metrics[key]]));
+  if (metrics && metricKeys.some(key => !Number.isSafeInteger(metrics[key]) || metrics[key] < 0)) throw new Error("Invalid collection counters");
   const firstPartyIds = [...new Set([...approved.firstPartyIds, ...items.filter(i => i.firstParty).map(i => i.id)])].filter(id => itemIds.has(id));
   return {items, aliases, cards, withdrawn: [...withdrawn], firstPartyIds, topics: {...approved.topics, topics: topicIndex}, hot, storyItems, reports: approved.reports,
     freshness: items.reduce((last, i) => i.discoveredAt > last ? i.discoveredAt : last, approved.freshness),
-    collection: {lastSuccessAt, attemptedSources: batch.sources.length, successfulSources: successful.length,
-      failedSources: batch.sources.length - successful.length, newArticles}};
+    collection: {lastSuccessAt, latestPublishedAt: items.map(i => time(i.publishedAt)).filter(Boolean).sort().at(-1) ?? null,
+      attemptedSources: batch.sources.length, successfulSources: successful.length,
+      failedSources: batch.sources.length - successful.length, newArticles, ...(metrics ? {metrics} : {})}};
 }
 
 const escapeHtml = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");

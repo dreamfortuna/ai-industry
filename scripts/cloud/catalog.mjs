@@ -17,7 +17,7 @@ const registry = [
   ["boston-dynamics-blog", "波士顿动力", "https://bostondynamics.com/blog/", "bostondynamics.com", /^\/blog\/[\w-]+\/?$/, "团队披露", "boston"],
   ["xiaomi-robotics-research", "小米机器人研究团队", "https://robotics.xiaomi.com/", "robotics.xiaomi.com", /^\/xiaomi-robotics-[a-z\d-]+\.html$/i, "团队披露", "xiaomi"],
   ["beijing-policy", "北京市人民政府", "https://www.beijing.gov.cn/zhengce/zhengcefagui/", "www.beijing.gov.cn", /^\/zhengce\/zhengcefagui\/\d+\/t\d+_\d+\.html$/, "政府文件", "beijing"],
-  ["us-ntsb-press", "美国国家运输安全委员会", "https://www.ntsb.gov/news/press-releases/Pages/default.aspx", "www.ntsb.gov", /^\/news\/press-releases\/Pages\/NR-[\da-z-]+\.aspx$/i, "政府文件", "ntsb"],
+  ["us-ntsb-press", "美国国家运输安全委员会", "https://www.ntsb.gov/news/press-releases/Pages/default.aspx", "www.ntsb.gov", /^\/news\/press-releases\/Pages\/NR(?:-[\da-z-]+|\d{8})\.aspx$/i, "政府文件", "ntsb"],
   ["wechat-jiqizhixin", "机器之心", "https://wechat2rss.xlab.app/feed/51e92aad2728acdd1fda7314be32b16639353001.xml", "mp.weixin.qq.com", null, "公众号文章"],
   ["wechat-qbitai", "量子位", "https://wechat2rss.xlab.app/feed/7131b577c61365cb47e81000738c10d872685908.xml", "mp.weixin.qq.com", null, "公众号文章"],
   ["wechat-khazix", "数字生命卡兹克", "https://wechat2rss.bestblogs.dev/feed/ff621c3e98d6ae6fceb3397e57441ffc6ea3c17f.xml", "mp.weixin.qq.com", null, "公众号文章"],

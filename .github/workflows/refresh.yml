@@ -50,6 +50,20 @@ jobs:
           load_public_file editorial editorial.json "$RUNNER_TEMP/editorial.json"
           node scripts/cloud/collect.mjs --state "$RUNNER_TEMP/source-state.json" --output "$RUNNER_TEMP/batch.json"
           node scripts/pages/merge-public.mjs --batch "$RUNNER_TEMP/batch.json" --seed edition.json --previous "$RUNNER_TEMP/previous.json" --editorial "$RUNNER_TEMP/editorial.json" --destination "$output"
+          node --input-type=module - "$output/edition.json" >> "$GITHUB_STEP_SUMMARY" <<'JS'
+          import { readFileSync } from "node:fs";
+          const { collection: run } = JSON.parse(readFileSync(process.argv[2], "utf8"));
+          const m = run.metrics;
+          console.log("### 本轮采集");
+          console.log("");
+          console.log(`成功解析 ${m.parsedSources} 个来源，${m.unchangedSources} 个来源返回 HTTP 304，失败 ${run.failedSources} 个。`);
+          console.log("");
+          console.log("| 计数项 | 条数 |\n| --- | ---: |");
+          for (const [label, count] of [
+            ["成功解析的列表原始条目", m.raw], ["通过时间、原文与主题筛选", m.relevant],
+            ["本轮重复原文", m.duplicate], ["本轮不同原文", m.unique], ["合并后本站新增", run.newArticles],
+          ]) console.log(`| ${label} | ${count} |`);
+          JS
       - uses: actions/upload-pages-artifact@v3
         with:
           path: ${{ runner.temp }}/site
