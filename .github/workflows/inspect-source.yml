@@ -1,0 +1,116 @@
+name: Inspect public source history
+on:
+  workflow_dispatch:
+    inputs:
+      before_run_id:
+        description: Earlier successful refresh run ID
+        required: true
+        type: string
+      after_run_id:
+        description: Later successful refresh run ID
+        required: true
+        type: string
+      source_id:
+        description: Public directory source ID (wechat-feed- followed by 16 hex digits)
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  inspect:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BEFORE: ${{ inputs.before_run_id }}
+      AFTER: ${{ inputs.after_run_id }}
+      SOURCE: ${{ inputs.source_id }}
+    steps:
+      - name: Check the two refresh runs and determine their exact cache keys
+        id: runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$BEFORE" =~ ^[1-9][0-9]{0,18}$ && "$AFTER" =~ ^[1-9][0-9]{0,18}$ && "$BEFORE" != "$AFTER" ]]
+          [[ "$SOURCE" =~ ^wechat-feed-[0-9a-f]{16}$ ]]
+          for id in "$BEFORE" "$AFTER"; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" > "$RUNNER_TEMP/run-$id.json"
+            jq -e '.path == ".github/workflows/refresh.yml" and .head_branch == "main" and .conclusion == "success" and (.run_attempt | type == "number" and . >= 1)' "$RUNNER_TEMP/run-$id.json" >/dev/null
+          done
+          jq -es '.[0].created_at < .[1].created_at' "$RUNNER_TEMP/run-$BEFORE.json" "$RUNNER_TEMP/run-$AFTER.json" >/dev/null
+          for side in before after; do
+            if [[ "$side" == before ]]; then id=$BEFORE; else id=$AFTER; fi
+            attempt=$(jq -r '.run_attempt' "$RUNNER_TEMP/run-$id.json")
+            echo "${side}_key=intelligence-sources-v1-$id-$attempt" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore earlier snapshot
+        id: earlier
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/source-state.json
+          key: ${{ steps.runs.outputs.before_key }}
+          fail-on-cache-miss: true
+      - name: Preserve the exact earlier snapshot on this runner
+        env:
+          HIT: ${{ steps.earlier.outputs.cache-hit }}
+        run: |
+          test "$HIT" = true
+          mv "$RUNNER_TEMP/source-state.json" "$RUNNER_TEMP/earlier-state.json"
+      - name: Restore later snapshot
+        id: later
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/source-state.json
+          key: ${{ steps.runs.outputs.after_key }}
+          fail-on-cache-miss: true
+      - name: Compare the selected public account
+        env:
+          HIT: ${{ steps.later.outputs.cache-hit }}
+        run: |
+          test "$HIT" = true
+          node --input-type=module <<'JS'
+          import { appendFileSync, readFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          import { publicArticleUrl, publicIdentity, readPublicDirectory } from './scripts/cloud/catalog.mjs';
+          const { RUNNER_TEMP: dir, SOURCE: id, BEFORE, AFTER } = process.env;
+          const json = file => JSON.parse(readFileSync(join(dir, file), 'utf8'));
+          const stamp = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
+          function snapshot(file, runId) {
+            const state = json(file), run = json('run-' + runId + '.json');
+            const source = readPublicDirectory(state.directory.xml).find(s => s.id === id);
+            const cursor = state.sources?.[id];
+            if (!source || !cursor) throw new Error('No history for this directory source in the requested snapshot');
+            const at = stamp(state.lastBatch?.generatedAt);
+            if (!at || Date.parse(at) < Date.parse(run.created_at) || Date.parse(at) > Date.parse(run.updated_at) + 1000) {
+              throw new Error('Snapshot timestamp does not match the selected refresh run');
+            }
+            const urls = new Map();
+            for (const entry of cursor.entries ?? []) {
+              const url = publicArticleUrl(id, entry.url);
+              if (url) urls.set(publicIdentity(url), url);
+            }
+            const lastSuccessAt = stamp(cursor.lastSuccessAt);
+            const status = ['ok', 'unchanged', 'error'].includes(cursor.status) ? cursor.status : null;
+            return { urls, meta: { runId, sourceId: id, batchAt: at, status,
+              parsedInThisRun: at === lastSuccessAt && status === 'ok',
+              successInThisRun: at === lastSuccessAt && ['ok', 'unchanged'].includes(status),
+              accountName: source.name.replace(/[^\p{L}\p{N}· ()（）._-]/gu, '').slice(0, 80),
+              lastSuccessAt, latestFeedPublishedAt: stamp(cursor.latestPublishedAt),
+              firstRelevantReadAt: stamp(cursor.firstRelevantReadAt), verifiedAt: stamp(cursor.verifiedAt),
+              relevantOriginalCount: urls.size }};
+          }
+          const before = snapshot('earlier-state.json', BEFORE), after = snapshot('source-state.json', AFTER);
+          const newlyRelevant = [...after.urls].filter(([key]) => !before.urls.has(key));
+          const result = { before: before.meta, after: after.meta,
+            relevantOriginalsAdded: newlyRelevant.length, earlierExample: before.urls.values().next().value ?? null,
+            addedExamples: newlyRelevant.slice(0, 5).map(([, url]) => url) };
+          const report = JSON.stringify(result, null, 2);
+          console.log(report);
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, ['```json', report, '```', ''].join('\n'));
+          JS
